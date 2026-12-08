@@ -28,6 +28,7 @@ import java.nio.file.Paths;
 import java.security.cert.CertificateException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
@@ -44,9 +45,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPOutputStream;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.IThrowableProxy;
+import ch.qos.logback.core.AppenderBase;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufHolder;
@@ -94,9 +101,12 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.reactivestreams.Publisher;
+import org.slf4j.LoggerFactory;
+import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
@@ -116,6 +126,7 @@ import reactor.netty.http.HttpProtocol;
 import reactor.netty.http.client.HttpClient;
 import reactor.netty.http.client.HttpClientRequest;
 import reactor.netty.http.client.PrematureCloseException;
+import reactor.netty.http.logging.ReactorNettyHttpMessageLogFactory;
 import reactor.netty.resources.ConnectionProvider;
 import reactor.netty.resources.LoopResources;
 import reactor.netty.tcp.SslProvider;
@@ -1553,6 +1564,115 @@ class HttpServerTests extends BaseHttpTest {
 	}
 
 	@Test
+	void testDecodingFailureDoesNotLogSensitiveData() throws Exception {
+		char[] padding = new char[10_000];
+		Arrays.fill(padding, 'a');
+		// The request headers exceed maxHeaderSize, the decoding fails after the sensitive headers are decoded
+		doTestDecodingFailureDoesNotLogSensitiveData(HttpProtocol.HTTP11, false,
+				port -> sendRawRequest(port,
+						"GET /test?token=query-secret HTTP/1.1\r\n" +
+						"Host: localhost\r\n" +
+						"Authorization: Bearer header-secret\r\n" +
+						"Cookie: session=cookie-secret\r\n" +
+						"X-Header: value\r\n" +
+						"X-Padding: " + new String(padding) + "\r\n\r\n"));
+	}
+
+	@Test
+	void testUnexpectedHttp2RequestDoesNotLogSensitiveData() throws Exception {
+		// The request is decoded successfully, but it is rejected because of the protocol version
+		doTestDecodingFailureDoesNotLogSensitiveData(HttpProtocol.HTTP11, false,
+				port -> sendRawRequest(port,
+						"GET /test?token=query-secret HTTP/2.0\r\n" +
+						"Host: localhost\r\n" +
+						"Authorization: Bearer header-secret\r\n" +
+						"Cookie: session=cookie-secret\r\n\r\n"));
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = HttpProtocol.class, names = {"HTTP11", "H2C"})
+	void testInvalidForwardedHeaderDoesNotLogSensitiveData(HttpProtocol protocol) throws Exception {
+		// The request is decoded successfully, but the server request cannot be created
+		doTestDecodingFailureDoesNotLogSensitiveData(protocol, true,
+				port -> createClient(port)
+				        .protocol(protocol)
+				        .headers(h -> h.add(HttpHeaderNames.AUTHORIZATION, "Bearer header-secret")
+				                       .add(HttpHeaderNames.COOKIE, "session=cookie-secret")
+				                       .add("X-Forwarded-Host", "a.example.com")
+				                       .add("X-Forwarded-Port", "invalid"))
+				        .get()
+				        .uri("/test?token=query-secret")
+				        .responseSingle((res, bytes) -> Mono.just(res.status().code()))
+				        .subscribe());
+	}
+
+	private void doTestDecodingFailureDoesNotLogSensitiveData(HttpProtocol protocol, boolean forwarded,
+			IntFunction<Disposable> sendRequest) throws Exception {
+		disposableServer =
+				createServer()
+				          .protocol(protocol)
+				          .forwarded(forwarded)
+				          .handle((req, res) -> res.sendString(Mono.just("test")))
+				          .bindNow();
+
+		WarnLogAppender appender = new WarnLogAppender();
+		appender.start();
+		Logger logger = (Logger) LoggerFactory.getLogger(HttpServerOperations.class);
+		Disposable request = null;
+		try {
+			logger.addAppender(appender);
+
+			request = sendRequest.apply(disposableServer.port());
+
+			assertThat(appender.latch.await(30, TimeUnit.SECONDS)).as("The decoding failure was not logged").isTrue();
+		}
+		finally {
+			logger.detachAppender(appender);
+			appender.stop();
+			if (request != null) {
+				request.dispose();
+			}
+		}
+
+		ILoggingEvent event = appender.events.get(0);
+		StringBuilder logged = new StringBuilder(event.getFormattedMessage());
+		for (IThrowableProxy t = event.getThrowableProxy(); t != null; t = t.getCause()) {
+			logged.append(t.getMessage());
+		}
+		assertThat(event.getFormattedMessage()).contains("Decoding failed", "<filtered>");
+		assertThat(logged.toString()).doesNotContain("header-secret", "cookie-secret", "query-secret");
+	}
+
+	private static Connection sendRawRequest(int port, String request) {
+		Connection connection =
+				TcpClient.create()
+				         .port(port)
+				         .wiretap(true)
+				         .connectNow();
+
+		connection.outbound()
+		          .sendString(Mono.just(request))
+		          .then()
+		          .subscribe();
+
+		return connection;
+	}
+
+	static final class WarnLogAppender extends AppenderBase<ILoggingEvent> {
+
+		final CountDownLatch latch = new CountDownLatch(1);
+		final List<ILoggingEvent> events = new CopyOnWriteArrayList<>();
+
+		@Override
+		protected void append(ILoggingEvent eventObject) {
+			if (Level.WARN.equals(eventObject.getLevel())) {
+				events.add(eventObject);
+				latch.countDown();
+			}
+		}
+	}
+
+	@Test
 	void testIssue891() throws Exception {
 		disposableServer =
 				createServer()
@@ -1953,6 +2073,7 @@ class HttpServerTests extends BaseHttpTest {
 				ServerCookieDecoder.STRICT,
 				ServerCookieEncoder.STRICT,
 				DEFAULT_FORM_DECODER_SPEC,
+				ReactorNettyHttpMessageLogFactory.INSTANCE,
 				null,
 				false);
 		ops.status(status);
@@ -2860,6 +2981,7 @@ class HttpServerTests extends BaseHttpTest {
 				ServerCookieDecoder.STRICT,
 				ServerCookieEncoder.STRICT,
 				DEFAULT_FORM_DECODER_SPEC,
+				ReactorNettyHttpMessageLogFactory.INSTANCE,
 				null,
 				false);
 		assertThat(ops.isFormUrlencoded()).isEqualTo(expectation);
