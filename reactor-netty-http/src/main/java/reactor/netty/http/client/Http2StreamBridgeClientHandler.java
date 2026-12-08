@@ -39,10 +39,12 @@ final class Http2StreamBridgeClientHandler extends ChannelDuplexHandler {
 
 	final ConnectionObserver observer;
 	final ChannelOperations.OnSetup opsFactory;
+	final boolean copyState;
 
-	Http2StreamBridgeClientHandler(ConnectionObserver listener, ChannelOperations.OnSetup opsFactory) {
+	Http2StreamBridgeClientHandler(ConnectionObserver listener, ChannelOperations.OnSetup opsFactory, boolean copyState) {
 		this.observer = listener;
 		this.opsFactory = opsFactory;
+		this.copyState = copyState;
 	}
 
 	@Override
@@ -59,6 +61,9 @@ final class Http2StreamBridgeClientHandler extends ChannelDuplexHandler {
 		ChannelOperations<?, ?> ops = opsFactory.create(Connection.from(ctx.channel()), observer, null);
 		if (ops != null) {
 			ops.bind();
+			if (copyState && ops instanceof HttpClientOperations) {
+				HttpClientOperations.copyState(((HttpClientOperations) ops));
+			}
 		}
 	}
 
